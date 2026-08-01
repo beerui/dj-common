@@ -310,6 +310,17 @@ export class SharedWorkerManager {
   }
 
   /**
+   * 构造 Worker 侧注册回调 payload（初次注册与 reinitialize 共用，避免字段漂移）
+   */
+  private toRegisterPayload(type: string, callbackId: string, skipHistoryMessage?: boolean): RegisterCallbackPayload {
+    return {
+      type,
+      callbackId,
+      skipHistoryMessage,
+    }
+  }
+
+  /**
    * 注册消息回调
    */
   registerCallback<T = unknown>(entry: MessageCallbackEntry<T>): string {
@@ -323,11 +334,7 @@ export class SharedWorkerManager {
 
     // 通知 Worker
     if (this.port) {
-      const payload: RegisterCallbackPayload = {
-        type: entry.type,
-        callbackId,
-        skipHistoryMessage: entry.skipHistoryMessage,
-      }
+      const payload = this.toRegisterPayload(entry.type, callbackId, entry.skipHistoryMessage)
       this.sendToWorker('TAB_REGISTER_CALLBACK' as TabToWorkerMessageType, payload)
       this.logger.debug(`[SharedWorkerManager] ✅ 已发送注册消息到 Worker: ${entry.type} (${callbackId})`)
     } else {
@@ -630,12 +637,9 @@ export class SharedWorkerManager {
       } as InitPayload
     )
 
-    // 重新注册所有回调
+    // 重新注册所有回调（必须包含 skipHistoryMessage，与初次 registerCallback 字段一致）
     for (const entry of this.callbacks.values()) {
-      const payload: RegisterCallbackPayload = {
-        type: entry.type,
-        callbackId: entry.id,
-      }
+      const payload = this.toRegisterPayload(entry.type, entry.id, entry.skipHistoryMessage)
       this.sendToWorker('TAB_REGISTER_CALLBACK' as TabToWorkerMessageType, payload)
       this.logger.debug(`[SharedWorkerManager] 重新注册回调: ${entry.type} (${entry.id})`)
     }

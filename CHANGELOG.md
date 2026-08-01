@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [1.0.4](https://github.com/beerui/dj-common/releases/tag/v1.0.4) (2026-08-01)
+
+### Bug Fixes
+
+- **SharedWorkerManager**: 修复 `reinitialize()` 重注册回调时丢失 `skipHistoryMessage` 的问题
+  - 标签页长时间挂起被 Worker 清理后，恢复时会触发 `TAB_NOT_FOUND` → `reinitialize()`
+  - 重注册 payload 原先只传 `type`/`callbackId`，Worker 将缺省视为 `false` 并回放 `lastMessageByType`
+  - 初次注册与 reinitialize 统一走 `toRegisterPayload`，避免字段漂移
+
 ## [1.0.3](https://github.com/beerui/dj-common/releases/tag/v1.0.3) (2026-03-31)
 
 ### Features
