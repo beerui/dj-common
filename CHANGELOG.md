@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [1.0.5](https://github.com/beerui/dj-common/releases/tag/v1.0.5) (2026-12-06)
+
+### Bug Fixes
+
+- **长连接**: 修复服务端在握手成功后鉴权失败并关闭连接时的无限重连
+  - 连接存活达到 `stableAfterMs`（10s）才清零重连计数；`onopen` 不再清零
+  - 连续 `failThreshold`（3）次未稳定断开（含握手失败，不限关闭码）后暂停自动重连，冷却 30s 起翻倍、上限 5 分钟，到期只试探 1 次
+  - 熔断在可见性切换、重复初始化、网络恢复等所有建连入口生效
+  - 旧连接的事件不再作用于当前实例
+- **SharedWorker**: 连接层错误不再广播 `WORKER_ERROR`，只有 Worker 启动失败才降级到直连
+- **MessageSocket**: 修复启动过程中 `stop()` 或重复 `start()` 后过期实例仍注册回调的并发问题
+
+### Features
+
+- 新增 `MessageSocket.revoke()`：声明当前 token 已失效，同源标签页的共享连接一并断开，同 token 不再重连
+- 新增配置项 `stableAfterMs` / `failThreshold` / `haltCooldownMs` / `haltCooldownMaxMs` / `onReconnectHalted` / `onConnectionStable`
+
 ## [1.0.4](https://github.com/beerui/dj-common/releases/tag/v1.0.4) (2026-08-01)
 
 ### Bug Fixes
