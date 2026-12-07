@@ -1,0 +1,24 @@
+CHANGELOG.md
+  s_6e7902236c8a70::t_f39cb36c0484ad 5-21
+package.json
+  s_6e7902236c8a70::t_272fba66d46c92 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.39",
+  "base_commit_sha": "f3882ccf14f5cdc31ad1aec1cc005e3a922fd406",
+  "prompts": {},
+  "sessions": {
+    "s_6e7902236c8a70": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_6e7902236c8a70",
+        "model": "unknown"
+      },
+      "human_author": "刘勇杰 <motou2017@163.com>",
+      "custom_attributes": {
+        "internal_commit_event_allowlist": "codeup.aliyun.com,codeup-*,devops.console.sdtyun.com,rd-*"
+      }
+    }
+  }
+}
