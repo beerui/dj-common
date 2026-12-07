@@ -1,4 +1,5 @@
 import { Logger, LogLevel } from './logger'
+import type { ReconnectHaltInfo } from './types'
 
 /**
  * WebSocket 配置选项
@@ -22,7 +23,22 @@ export interface WebSocketConfig {
   logLevel?: LogLevel
   /** 是否启用网络状态监听（网络恢复时自动重连），默认 true */
   enableNetworkListener?: boolean
+  /** 连接打开后存活多久（毫秒）才算稳定，默认 10000。只看存活时长，收到消息不算 */
+  stableAfterMs?: number
+  /** 连续未稳定断开（含握手失败）多少次后熔断，默认 3 */
+  failThreshold?: number
+  /** 首次熔断冷却（毫秒），之后翻倍，默认 30000 */
+  haltCooldownMs?: number
+  /** 熔断冷却上限（毫秒），默认 300000 */
+  haltCooldownMaxMs?: number
+  /** 熔断回调（页面据此校验登录态） */
+  onReconnectHalted?: (info: ReconnectHaltInfo) => void
+  /** 连接达到稳定的回调 */
+  onConnectionStable?: () => void
 }
+
+/** ±20% 抖动，避免服务端发版后大量客户端同频重连 */
+const jitter = (ms: number) => Math.round(ms * (0.8 + Math.random() * 0.4))
 
 /**
  * 消息数据结构
@@ -75,6 +91,9 @@ export class WebSocketClient {
   /** 当前连接的 URL */
   protected currentUrl: string | null = null
 
+  /** 现有 socket 使用的地址 */
+  private socketUrl: string | null = null
+
   /** 配置选项 */
   protected config: Required<WebSocketConfig>
 
@@ -86,6 +105,24 @@ export class WebSocketClient {
 
   /** 是否已初始化网络监听 */
   protected networkListenerInitialized = false
+
+  /** 当前连接是否已达到稳定 */
+  protected stable = false
+
+  /** 稳定判定定时器 */
+  protected stableTimer: number | null = null
+
+  /** 连续未稳定断开次数（含握手失败，不区分关闭码） */
+  protected failStreak = 0
+
+  /** 连续熔断次数（决定冷却时长） */
+  protected haltCount = 0
+
+  /** 熔断冷却到期时间戳（ms），期间不建连 */
+  protected haltedUntil = 0
+
+  /** 熔断冷却定时器 */
+  protected haltTimer: number | null = null
 
   /** 日志器 */
   protected readonly logger: Logger
@@ -106,6 +143,12 @@ export class WebSocketClient {
     }),
     logLevel: 'warn',
     enableNetworkListener: true,
+    stableAfterMs: 10000,
+    failThreshold: 3,
+    haltCooldownMs: 30000,
+    haltCooldownMaxMs: 300000,
+    onReconnectHalted: () => {},
+    onConnectionStable: () => {},
   }
 
   /**
@@ -140,34 +183,66 @@ export class WebSocketClient {
     this.currentUrl = targetUrl
     this.manualClose = false
 
+    // 熔断冷却期内任何路径（可见性、网络恢复、重复调用）都不得建连
+    if (Date.now() < this.haltedUntil) return
+    this.clearHaltTimer()
+
+    // 避免重复建连；换地址时先摘掉旧连接，它的事件不再作用于当前实例
+    if (this.socket) {
+      const state = this.socket.readyState
+      if (this.socketUrl === targetUrl && (state === WebSocket.CONNECTING || state === WebSocket.OPEN)) return
+      this.closeSocket()
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+
     // 初始化网络状态监听
     this.initNetworkListener()
 
     try {
-      this.socket = new WebSocket(targetUrl)
+      const socket = new WebSocket(targetUrl)
+      this.socket = socket
+      this.socketUrl = targetUrl
+      this.stable = false
 
-      this.socket.onopen = () => {
+      socket.onopen = () => {
+        if (socket !== this.socket) return
         this.logger.info('[WebSocketClient] 连接成功')
-        this.reconnectAttempts = 0
         this.startHeartbeat()
+        // 握手成功不代表可用（服务端可能在 101 之后才鉴权），存活足够久才清零重连计数
+        this.clearStableTimer()
+        this.stableTimer = window.setTimeout(() => this.markStable(), this.config.stableAfterMs)
         this.onOpen()
       }
 
-      this.socket.onmessage = (event: MessageEvent) => {
+      socket.onmessage = (event: MessageEvent) => {
+        if (socket !== this.socket) return
         this.handleIncoming(event.data)
       }
 
-      this.socket.onclose = (event: CloseEvent) => {
+      socket.onclose = (event: CloseEvent) => {
+        if (socket !== this.socket) return
+        const wasStable = this.stable
+        this.socket = null
+        this.stable = false
+        this.clearStableTimer()
         this.logger.info('[WebSocketClient] 连接关闭', event.code, event.reason)
         this.stopHeartbeat()
         this.onClose(event)
-
-        if (!this.manualClose && this.config.autoReconnect) {
-          this.scheduleReconnect()
+        if (this.manualClose || !this.config.autoReconnect) return
+        if (wasStable) {
+          this.reconnectAttempts = 0
+        } else if (++this.failStreak >= this.config.failThreshold) {
+          this.halt(event.code)
+          return
         }
+        this.scheduleReconnect()
       }
 
-      this.socket.onerror = (event: Event) => {
+      socket.onerror = (event: Event) => {
+        if (socket !== this.socket) return
         this.logger.error('[WebSocketClient] 连接错误', event)
         this.stopHeartbeat()
         this.onError(event)
@@ -175,9 +250,75 @@ export class WebSocketClient {
     } catch (error) {
       this.logger.error('[WebSocketClient] 连接失败', error)
       if (this.config.autoReconnect && !this.manualClose) {
-        this.scheduleReconnect()
+        if (++this.failStreak >= this.config.failThreshold) this.halt()
+        else this.scheduleReconnect()
       }
     }
+  }
+
+  /** 连接存活达到 stableAfterMs：清零重连与熔断计数 */
+  protected markStable(): void {
+    this.clearStableTimer()
+    if (this.stable || !this.socket || this.socket.readyState !== WebSocket.OPEN) return
+    this.stable = true
+    this.reconnectAttempts = 0
+    this.failStreak = 0
+    this.haltCount = 0
+    this.config.onConnectionStable()
+  }
+
+  protected clearStableTimer(): void {
+    if (this.stableTimer) {
+      clearTimeout(this.stableTimer)
+      this.stableTimer = null
+    }
+  }
+
+  protected clearHaltTimer(): void {
+    if (this.haltTimer) {
+      clearTimeout(this.haltTimer)
+      this.haltTimer = null
+    }
+  }
+
+  /** 熔断：冷却期后只放行 1 次试探连接，失败则冷却翻倍 */
+  protected halt(code?: number): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    this.clearHaltTimer()
+    this.haltCount += 1
+    const cooldownMs = jitter(
+      Math.min(this.config.haltCooldownMs * 2 ** (this.haltCount - 1), this.config.haltCooldownMaxMs)
+    )
+    this.haltedUntil = Date.now() + cooldownMs
+    this.logger.warn('[WebSocketClient] 连续未稳定断开，暂停自动重连', {
+      haltCount: this.haltCount,
+      cooldownMs,
+      code,
+    })
+    this.haltTimer = window.setTimeout(() => this.releaseHalt(), cooldownMs)
+    this.config.onReconnectHalted({ reason: 'unstable', haltCount: this.haltCount, cooldownMs, code })
+  }
+
+  protected releaseHalt(): void {
+    this.clearHaltTimer()
+    this.haltedUntil = 0
+    this.failStreak = this.config.failThreshold - 1
+    this.reconnectAttempts = 0
+    if (!this.manualClose && this.currentUrl) this.connect(this.currentUrl)
+  }
+
+  /** 新建实例时继承同一 token 的熔断状态（MessageSocket 重新 start 时使用） */
+  public deferConnect(until: number, haltCount: number, url?: string): void {
+    this.currentUrl = url || this.config.url
+    this.manualClose = false
+    this.haltCount = haltCount
+    this.haltedUntil = until
+    this.initNetworkListener()
+    this.clearHaltTimer()
+    this.haltTimer = window.setTimeout(() => this.releaseHalt(), Math.max(0, until - Date.now()))
   }
 
   /**
@@ -192,7 +333,7 @@ export class WebSocketClient {
     }
 
     this.reconnectAttempts += 1
-    const delay = Math.min(this.config.reconnectDelay * this.reconnectAttempts, this.config.reconnectDelayMax)
+    const delay = jitter(Math.min(this.config.reconnectDelay * this.reconnectAttempts, this.config.reconnectDelayMax))
 
     this.logger.debug(`[WebSocketClient] 将在 ${delay}ms 后进行第 ${this.reconnectAttempts} 次重连`)
 
@@ -208,19 +349,27 @@ export class WebSocketClient {
     this.manualClose = true
     this.stopHeartbeat()
     this.removeNetworkListener()
+    this.clearStableTimer()
+    this.clearHaltTimer()
 
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
 
-    if (this.socket) {
-      this.socket.close()
-      this.socket = null
-    }
+    this.closeSocket()
 
     this.currentUrl = null
     this.reconnectAttempts = 0
+  }
+
+  /** 摘除并关闭当前连接（先置空再 close，旧连接的事件会被忽略） */
+  protected closeSocket(): void {
+    const socket = this.socket
+    this.socket = null
+    this.stable = false
+    this.clearStableTimer()
+    socket?.close()
   }
 
   /**
@@ -401,6 +550,12 @@ export class WebSocketClient {
 
     // 如果已连接，无需重连
     if (this.isConnected()) {
+      return
+    }
+
+    // 熔断中：只放行 1 次试探（不清空熔断计数）
+    if (Date.now() < this.haltedUntil) {
+      this.releaseHalt()
       return
     }
 

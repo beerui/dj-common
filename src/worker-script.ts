@@ -16,7 +16,11 @@ const WorkerToTabMessageType = {
   WORKER_AUTH_CONFLICT: 'WORKER_AUTH_CONFLICT',
   WORKER_PONG: 'WORKER_PONG',
   WORKER_TAB_NOT_FOUND: 'WORKER_TAB_NOT_FOUND',
+  WORKER_RECONNECT_HALTED: 'WORKER_RECONNECT_HALTED',
 }
+
+/** ±20% 抖动，避免服务端发版后大量客户端同频重连 */
+const jitter = (ms: number) => Math.round(ms * (0.8 + Math.random() * 0.4))
 
 // TypeScript 类型定义（编译后会被移除）
 type WorkerToTabMessageTypeValue = (typeof WorkerToTabMessageType)[keyof typeof WorkerToTabMessageType]
@@ -60,6 +64,10 @@ interface InitPayload {
     reconnectDelayMax?: number
     autoReconnect?: boolean
     logLevel?: string
+    stableAfterMs?: number
+    failThreshold?: number
+    haltCooldownMs?: number
+    haltCooldownMaxMs?: number
   }
   sharedWorkerIdleTimeout?: number
 }
@@ -100,6 +108,14 @@ interface ServerMessagePayload {
 interface ErrorPayload {
   message: string
   error?: unknown
+}
+
+interface ReconnectHaltInfo {
+  reason: 'unstable' | 'revoked'
+  haltCount: number
+  cooldownMs: number
+  code?: number
+  liveMs?: number
 }
 
 interface AuthConflictPayload {
@@ -157,11 +173,27 @@ class WebSocketManager {
   /** 上次连接打开时间 */
   private lastOpenAt = 0
 
-  /** 连续快速被服务端正常关闭(1000)次数 */
-  private fastClose1000Count = 0
+  /** 连续未稳定断开次数（握手失败或打开后未存活到 stableAfterMs，不区分关闭码） */
+  private failStreak = 0
+  /** 当前 token 的连续熔断次数（决定冷却时长） */
+  private haltCount = 0
+  /** 熔断冷却到期时间戳（ms），期间任何路径都不得建连 */
+  private haltedUntil = 0
 
-  /** 自动重连熔断到期时间戳（ms） */
-  private reconnectSuppressedUntil = 0
+  /** 熔断冷却定时器 */
+  private haltTimer: ReturnType<typeof setTimeout> | null = null
+
+  /** 页面声明已失效的 token：同 token 永不再连，换新 token 才恢复 */
+  private revokedTokens: Set<string> = new Set()
+
+  /** 当前连接是否已达到稳定 */
+  private stable = false
+
+  /** 稳定判定定时器 */
+  private stableTimer: ReturnType<typeof setTimeout> | null = null
+
+  /** 最近一次熔断信息（熔断期间加入的标签页需要补发） */
+  private lastHalt: ReconnectHaltInfo | null = null
 
   /** 配置 */
   private config: InitPayload['config'] | null = null
@@ -225,6 +257,10 @@ class WebSocketManager {
   addTab(port: MessagePort, message: TabToWorkerMessage): void {
     const { tabId, payload } = message
     const initPayload = payload as InitPayload
+    if (!initPayload?.url || !initPayload.userId || !initPayload.token) {
+      console.warn('[SharedWorker] 忽略缺少 url/userId/token 的 TAB_INIT')
+      return
+    }
 
     // 检查身份冲突
     if (this.currentUserId && this.currentUserId !== initPayload.userId) {
@@ -257,6 +293,12 @@ class WebSocketManager {
     const nextBaseUrl = initPayload.url
     const nextUserId = initPayload.userId
     const nextToken = initPayload.token
+    // 过期标签页带着已声明失效的 token 重新初始化：不得覆盖当前凭证，也不得重连
+    if (this.revokedTokens.has(nextToken) && this.currentToken !== nextToken) {
+      const revoked: ReconnectHaltInfo = { reason: 'revoked', haltCount: 0, cooldownMs: 0 }
+      this.sendToTab(port, WorkerToTabMessageType.WORKER_RECONNECT_HALTED, revoked)
+      return
+    }
     const nextUrl = `${nextBaseUrl}/${nextUserId}?token=${encodeURIComponent(nextToken)}`
 
     const hasExistingIdentity =
@@ -287,6 +329,11 @@ class WebSocketManager {
         console.warn('[SharedWorker]', conflictPayload.message)
       }
 
+      // 新凭证：清空熔断状态
+      if (this.currentToken !== nextToken) {
+        this.resetHalt()
+      }
+
       // 更新为最新的连接参数
       this.currentBaseUrl = nextBaseUrl
       this.currentUserId = nextUserId
@@ -307,6 +354,11 @@ class WebSocketManager {
       // 未变化时，仅更新配置/超时时间（允许新 tab 提供更完整配置）
       this.config = initPayload.config
       this.sharedWorkerIdleTimeout = initPayload.sharedWorkerIdleTimeout ?? this.sharedWorkerIdleTimeout
+    }
+
+    // 熔断/失效中：告知新加入的标签页，便于页面校验登录态
+    if (this.isBlocked() && this.lastHalt) {
+      this.sendToTab(port, WorkerToTabMessageType.WORKER_RECONNECT_HALTED, this.lastHalt)
     }
 
     // 若已有连接，直接通知该标签页
@@ -424,11 +476,9 @@ class WebSocketManager {
       return
     }
 
-    // 熔断：短时间内被服务端频繁正常关闭时，暂停自动重连，避免打爆服务端/刷屏
-    if (Date.now() < this.reconnectSuppressedUntil) {
-      console.warn('[SharedWorker] 自动重连已熔断，暂不连接', {
-        suppressedUntil: this.reconnectSuppressedUntil,
-      })
+    // 熔断冷却或凭证已失效：可见性切换、新标签页、网络恢复等任何路径都不得建连
+    if (this.isBlocked()) {
+      console.warn('[SharedWorker] 自动重连已熔断/凭证已失效，暂不连接', { haltedUntil: this.haltedUntil })
       return
     }
 
@@ -445,85 +495,61 @@ class WebSocketManager {
 
     this.manualClose = false
     this.clearReconnectTimer()
+    this.clearHaltTimer()
 
     try {
-      this.socket = new WebSocket(this.currentUrl)
+      const socket = new WebSocket(this.currentUrl)
+      this.socket = socket
+      this.stable = false
+      this.lastOpenAt = 0
 
-      this.socket.onopen = () => {
+      socket.onopen = () => {
+        if (socket !== this.socket) return
         console.log('[SharedWorker] ✅ WebSocket 连接成功')
-        this.reconnectAttempts = 0
         this.lastOpenAt = Date.now()
-        this.fastClose1000Count = 0
         this.startHeartbeat()
+        // 握手成功不代表可用（服务端可能在 101 之后才鉴权），存活足够久才清零重连计数
+        this.clearStableTimer()
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        this.stableTimer = (globalThis as any).setTimeout(() => this.markStable(), this.config?.stableAfterMs ?? 10000)
 
         // 通知所有标签页已连接
-        console.log(`[SharedWorker] 通知 ${this.tabs.size} 个标签页: 已连接`)
         this.broadcastToAllTabs(WorkerToTabMessageType.WORKER_CONNECTED, {})
       }
 
-      this.socket.onmessage = (event: MessageEvent) => {
+      socket.onmessage = (event: MessageEvent) => {
+        if (socket !== this.socket) return
         this.handleIncoming(event.data)
       }
 
-      this.socket.onclose = (event: CloseEvent) => {
-        const now = Date.now()
-        const liveMs = this.lastOpenAt ? now - this.lastOpenAt : -1
-        console.log('[SharedWorker] WebSocket 连接关闭', {
-          code: event.code,
-          reason: event.reason,
-          wasClean: (event as any).wasClean,
-          liveMs,
-        })
+      socket.onclose = (event: CloseEvent) => {
+        if (socket !== this.socket) return
+        const liveMs = this.lastOpenAt ? Date.now() - this.lastOpenAt : -1
+        const wasStable = this.stable
+        this.socket = null
+        this.stable = false
+        this.clearStableTimer()
         this.stopHeartbeat()
+        console.log('[SharedWorker] WebSocket 连接关闭', { code: event.code, reason: event.reason, liveMs, wasStable })
 
         // 通知所有标签页已断开
         this.broadcastToAllTabs(WorkerToTabMessageType.WORKER_DISCONNECTED, {})
-
-        // 诊断：服务端正常关闭(1000)且“快速关闭”，多半是服务端策略（鉴权失败/单连接踢线/频控等）
-        if (event.code === 1000 && liveMs >= 0 && liveMs < 3000) {
-          this.fastClose1000Count += 1
-          console.warn('[SharedWorker] 检测到快速 1000 关闭', {
-            fastClose1000Count: this.fastClose1000Count,
-            liveMs,
-          })
-
-          // 连续快速关闭达到阈值：熔断 60s 并广播错误给页面，避免无限重连
-          if (this.fastClose1000Count >= 3) {
-            this.reconnectSuppressedUntil = now + 60000
-            const errorPayload: ErrorPayload = {
-              message:
-                'WebSocket 被服务端频繁正常关闭(1000)，已临时暂停自动重连 60s。请检查 token/服务端是否限制同账号多连接/是否需要额外鉴权消息。',
-              error: {
-                code: event.code,
-                reason: event.reason,
-                liveMs,
-              },
-            }
-            this.broadcastToAllTabs(WorkerToTabMessageType.WORKER_ERROR, errorPayload)
-            return
-          }
-        } else {
-          // 非快速 1000，重置计数
-          this.fastClose1000Count = 0
+        if (this.manualClose || !this.config?.autoReconnect) return
+        if (wasStable) {
+          this.reconnectAttempts = 0
+        } else if (this.countFailure()) {
+          this.halt({ code: event.code, liveMs })
+          return
         }
-
         // 仅在「有可见标签页」时才自动重连（避免后台空转重连）
-        if (!this.manualClose && this.config?.autoReconnect && this.tabs.size > 0 && this.hasVisibleTab()) {
-          this.scheduleReconnect()
-        }
+        if (this.tabs.size > 0 && this.hasVisibleTab()) this.scheduleReconnect()
       }
 
-      this.socket.onerror = (event: Event) => {
+      socket.onerror = (event: Event) => {
+        if (socket !== this.socket) return
+        // 连接层错误必然伴随 onclose，由 onclose 统一计数；不再广播 WORKER_ERROR，避免页面把断链误判为 Worker 故障而降级
         console.error('[SharedWorker] WebSocket 连接错误', event)
         this.stopHeartbeat()
-
-        const errorPayload: ErrorPayload = {
-          message: 'WebSocket 连接错误',
-          error: event,
-        }
-
-        // 通知所有标签页发生错误
-        this.broadcastToAllTabs(WorkerToTabMessageType.WORKER_ERROR, errorPayload)
       }
     } catch (error) {
       console.error('[SharedWorker] 创建 WebSocket 连接失败', error)
@@ -536,9 +562,93 @@ class WebSocketManager {
       this.broadcastToAllTabs(WorkerToTabMessageType.WORKER_ERROR, errorPayload)
 
       if (this.config?.autoReconnect && !this.manualClose) {
-        this.scheduleReconnect()
+        if (this.countFailure()) this.halt()
+        else this.scheduleReconnect()
       }
     }
+  }
+
+  private isRevoked(): boolean {
+    return this.currentToken !== null && this.revokedTokens.has(this.currentToken)
+  }
+
+  /** 熔断冷却中，或当前 token 已失效 */
+  private isBlocked(): boolean {
+    return Date.now() < this.haltedUntil || this.isRevoked()
+  }
+
+  /** 记一次未稳定断开（含握手失败），返回是否达到熔断阈值 */
+  private countFailure(): boolean {
+    this.failStreak += 1
+    return this.failStreak >= (this.config?.failThreshold ?? 3)
+  }
+
+  /** 连接存活达到 stableAfterMs：清零重连与熔断计数 */
+  private markStable(): void {
+    this.clearStableTimer()
+    if (this.stable || !this.socket || this.socket.readyState !== WebSocket.OPEN) return
+    this.stable = true
+    this.reconnectAttempts = 0
+    this.failStreak = 0
+    this.haltCount = 0
+    this.lastHalt = null
+  }
+
+  private clearStableTimer(): void {
+    if (this.stableTimer !== null) {
+      clearTimeout(this.stableTimer)
+      this.stableTimer = null
+    }
+  }
+
+  private clearHaltTimer(): void {
+    if (this.haltTimer !== null) {
+      clearTimeout(this.haltTimer)
+      this.haltTimer = null
+    }
+  }
+
+  private resetHalt(): void {
+    this.clearHaltTimer()
+    this.haltedUntil = 0
+    this.failStreak = 0
+    this.haltCount = 0
+    this.lastHalt = null
+  }
+
+  /** 熔断：冷却期后只放行 1 次试探，失败则冷却翻倍（30s→60s→…→5min） */
+  private halt(detail: Pick<ReconnectHaltInfo, 'code' | 'liveMs'> = {}): void {
+    this.clearReconnectTimer()
+    this.clearHaltTimer()
+    this.haltCount += 1
+    const base = this.config?.haltCooldownMs ?? 30000
+    const max = this.config?.haltCooldownMaxMs ?? 300000
+    const cooldownMs = jitter(Math.min(base * 2 ** (this.haltCount - 1), max))
+    this.haltedUntil = Date.now() + cooldownMs
+    this.lastHalt = { reason: 'unstable', haltCount: this.haltCount, cooldownMs, ...detail }
+    console.warn('[SharedWorker] 连续未稳定断开，暂停自动重连', this.lastHalt)
+    this.broadcastToAllTabs(WorkerToTabMessageType.WORKER_RECONNECT_HALTED, this.lastHalt)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    this.haltTimer = (globalThis as any).setTimeout(() => this.releaseHalt(), cooldownMs)
+  }
+
+  private releaseHalt(): void {
+    this.clearHaltTimer()
+    this.haltedUntil = 0
+    this.failStreak = (this.config?.failThreshold ?? 3) - 1
+    this.reconnectAttempts = 0
+    if (this.tabs.size > 0 && this.hasVisibleTab()) this.connect()
+  }
+
+  /** 页面声明某 token 已失效（退出/改密/注销/会话校验 401）：断开且同 token 不再重连 */
+  revoke(token: string): void {
+    if (!token || token !== this.currentToken) return
+    this.revokedTokens.add(token)
+    this.clearHaltTimer()
+    this.disconnect()
+    this.lastMessageByType.clear()
+    this.lastHalt = { reason: 'revoked', haltCount: this.haltCount, cooldownMs: 0 }
+    this.broadcastToAllTabs(WorkerToTabMessageType.WORKER_RECONNECT_HALTED, this.lastHalt)
   }
 
   /**
@@ -562,7 +672,7 @@ class WebSocketManager {
     }
 
     this.reconnectAttempts += 1
-    const delay = Math.min(reconnectDelay * this.reconnectAttempts, reconnectDelayMax)
+    const delay = jitter(Math.min(reconnectDelay * this.reconnectAttempts, reconnectDelayMax))
 
     console.log(`[SharedWorker] 将在 ${delay}ms 后进行第 ${this.reconnectAttempts} 次重连`)
 
@@ -581,10 +691,14 @@ class WebSocketManager {
     this.clearIdleTimer()
 
     this.clearReconnectTimer()
+    this.clearStableTimer()
+    this.stable = false
 
     if (this.socket) {
-      this.socket.close()
+      const socket = this.socket
       this.socket = null
+      socket.close()
+      this.broadcastToAllTabs(WorkerToTabMessageType.WORKER_DISCONNECTED, {})
     }
 
     this.reconnectAttempts = 0
@@ -860,14 +974,19 @@ class WebSocketManager {
       return
     }
 
+    if (this.isRevoked()) return
+
+    // 熔断中：只放行 1 次试探（保留熔断计数，失败则冷却翻倍）
+    if (Date.now() < this.haltedUntil) {
+      this.releaseHalt()
+      return
+    }
+
     // 重置重连计数
     this.reconnectAttempts = 0
 
     // 清除可能存在的重连定时器
     this.clearReconnectTimer()
-
-    // 重置熔断状态
-    this.reconnectSuppressedUntil = 0
 
     // 如果有可见标签页且有 URL，立即尝试重连
     if (this.currentUrl && this.hasVisibleTab()) {
@@ -950,6 +1069,10 @@ const wsManager = new WebSocketManager()
 
       case 'TAB_NETWORK_ONLINE':
         wsManager.handleNetworkOnline()
+        break
+
+      case 'TAB_REVOKE':
+        wsManager.revoke((message.payload as { token?: string })?.token ?? '')
         break
 
       default:

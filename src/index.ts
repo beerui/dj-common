@@ -30,6 +30,8 @@ export type {
   ServerMessagePayload,
   ErrorPayload,
   AuthConflictPayload,
+  RevokePayload,
+  ReconnectHaltInfo,
   TabInfo,
   SharedWorkerConfig,
 } from './types'

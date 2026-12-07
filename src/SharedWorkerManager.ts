@@ -18,6 +18,8 @@ import type {
   ServerMessagePayload,
   ErrorPayload,
   AuthConflictPayload,
+  RevokePayload,
+  ReconnectHaltInfo,
 } from './types'
 
 /**
@@ -82,6 +84,9 @@ export class SharedWorkerManager {
 
   /** 身份冲突回调 */
   private onAuthConflictCallback: ((conflict: AuthConflictPayload) => void) | null = null
+
+  /** 重连熔断/凭证失效回调 */
+  private onHaltedCallback: ((info: ReconnectHaltInfo) => void) | null = null
 
   /** 标签页心跳定时器（用于让 Worker 能识别已关闭标签页） */
   private pingTimer: ReturnType<typeof globalThis.setInterval> | null = null
@@ -174,15 +179,6 @@ export class SharedWorkerManager {
       this.setupNetworkListener()
 
       // 发送初始化消息（只发送可序列化的配置项）
-      const serializableConfig = {
-        heartbeatInterval: this.config.config.heartbeatInterval,
-        maxReconnectAttempts: this.config.config.maxReconnectAttempts,
-        reconnectDelay: this.config.config.reconnectDelay,
-        reconnectDelayMax: this.config.config.reconnectDelayMax,
-        autoReconnect: this.config.config.autoReconnect,
-        logLevel: this.config.config.logLevel,
-      }
-
       this.sendToWorker(
         'TAB_INIT' as TabToWorkerMessageType,
         {
@@ -190,7 +186,7 @@ export class SharedWorkerManager {
           userId: this.config.userId,
           token: this.config.token,
           isVisible: !document.hidden,
-          config: serializableConfig,
+          config: this.toWorkerConfig(),
           sharedWorkerIdleTimeout: this.config.sharedWorkerIdleTimeout,
         } as InitPayload
       )
@@ -321,6 +317,25 @@ export class SharedWorkerManager {
   }
 
   /**
+   * 传给 Worker 的配置项（只含可序列化字段；初次 TAB_INIT 与 reinitialize 共用）
+   */
+  private toWorkerConfig(): InitPayload['config'] {
+    const config = this.config.config
+    return {
+      heartbeatInterval: config.heartbeatInterval,
+      maxReconnectAttempts: config.maxReconnectAttempts,
+      reconnectDelay: config.reconnectDelay,
+      reconnectDelayMax: config.reconnectDelayMax,
+      autoReconnect: config.autoReconnect,
+      logLevel: config.logLevel,
+      stableAfterMs: config.stableAfterMs,
+      failThreshold: config.failThreshold,
+      haltCooldownMs: config.haltCooldownMs,
+      haltCooldownMaxMs: config.haltCooldownMaxMs,
+    }
+  }
+
+  /**
    * 注册消息回调
    */
   registerCallback<T = unknown>(entry: MessageCallbackEntry<T>): string {
@@ -439,6 +454,20 @@ export class SharedWorkerManager {
   }
 
   /**
+   * 设置重连熔断/凭证失效回调
+   */
+  onHalted(callback: (info: ReconnectHaltInfo) => void): void {
+    this.onHaltedCallback = callback
+  }
+
+  /** 声明当前 token 已失效：Worker 断开并对同 token 停止重连（影响同源所有标签页） */
+  revoke(): void {
+    if (!this.port) return
+    const payload: RevokePayload = { token: this.config.token }
+    this.sendToWorker('TAB_REVOKE' as TabToWorkerMessageType, payload)
+  }
+
+  /**
    * 设置身份冲突回调
    */
   onAuthConflict(callback: (conflict: AuthConflictPayload) => void): void {
@@ -489,6 +518,12 @@ export class SharedWorkerManager {
       case 'WORKER_AUTH_CONFLICT' as WorkerToTabMessageType:
         this.logger.warn('[SharedWorkerManager] 身份冲突', message.payload)
         this.onAuthConflictCallback?.(message.payload as AuthConflictPayload)
+        break
+
+      case 'WORKER_RECONNECT_HALTED' as WorkerToTabMessageType:
+        this.connected = false
+        this.logger.warn('[SharedWorkerManager] 重连已熔断/凭证失效', message.payload)
+        this.onHaltedCallback?.(message.payload as ReconnectHaltInfo)
         break
 
       case 'WORKER_PONG' as WorkerToTabMessageType:
@@ -616,15 +651,6 @@ export class SharedWorkerManager {
       return
     }
 
-    const serializableConfig = {
-      heartbeatInterval: this.config.config.heartbeatInterval,
-      maxReconnectAttempts: this.config.config.maxReconnectAttempts,
-      reconnectDelay: this.config.config.reconnectDelay,
-      reconnectDelayMax: this.config.config.reconnectDelayMax,
-      autoReconnect: this.config.config.autoReconnect,
-      logLevel: this.config.config.logLevel,
-    }
-
     this.sendToWorker(
       'TAB_INIT' as TabToWorkerMessageType,
       {
@@ -632,7 +658,7 @@ export class SharedWorkerManager {
         userId: this.config.userId,
         token: this.config.token,
         isVisible: true,
-        config: serializableConfig,
+        config: this.toWorkerConfig(),
         sharedWorkerIdleTimeout: this.config.sharedWorkerIdleTimeout,
       } as InitPayload
     )

@@ -1,7 +1,7 @@
 import { WebSocketClient, WebSocketConfig, MessageCallbackEntry, MessageCallback } from './WebSocketClient'
 import { Logger, LogLevel } from './logger'
 import { SharedWorkerManager } from './SharedWorkerManager'
-import type { ConnectionMode } from './types'
+import type { ConnectionMode, ReconnectHaltInfo } from './types'
 
 /**
  * MessageSocket 配置选项
@@ -95,7 +95,16 @@ export class MessageSocket {
     sharedWorkerIdleTimeout: 30000, // SharedWorker 空闲超时时间，默认 30 秒
     forceNewWorkerOnStart: false, // 启动时强制重置 Worker 状态，默认 false（仅在需要强制刷新连接参数时使用）
     enableNetworkListener: true, // 是否启用网络状态监听（网络恢复时自动重连），默认 true
+    stableAfterMs: 10000, // 连接存活多久才算稳定，默认 10 秒
+    failThreshold: 3, // 连续未稳定断开多少次后熔断，默认 3 次
+    haltCooldownMs: 30000, // 首次熔断冷却，之后翻倍，默认 30 秒
+    haltCooldownMaxMs: 300000, // 熔断冷却上限，默认 5 分钟
+    onReconnectHalted: () => {}, // 熔断/凭证失效回调
+    onConnectionStable: () => {}, // 连接稳定回调（仅直连模式）
   }
+
+  /** 直连模式下按 token 记住熔断状态，避免可见性切换/重复 start 绕过冷却 */
+  private static haltState: { token: string; until: number; haltCount: number } | null = null
 
   /** WebSocket 客户端实例 */
   private static client: WebSocketClient | null = null
@@ -312,8 +321,18 @@ export class MessageSocket {
     }
   }
 
+  /** 把熔断信息交给页面（只转发当前 token 的） */
+  private static notifyHalted(token: string, info: ReconnectHaltInfo): void {
+    if (token !== MessageSocket.currentToken) return
+    try {
+      MessageSocket.config.onReconnectHalted?.(info)
+    } catch (error) {
+      MessageSocket.logger.warn('[MessageSocket] onReconnectHalted 回调异常', error)
+    }
+  }
+
   /**
-   * 使用 SharedWorker 模式启动
+   * 使用 SharedWorker 模式启动（仅 Worker 启动失败才降级；Worker 内断链/熔断不降级）
    */
   private static async startWithSharedWorker(options: MessageSocketStartOptions): Promise<void> {
     const { userId, token } = options
@@ -326,43 +345,86 @@ export class MessageSocket {
     MessageSocket.currentToken = token
 
     // 创建 SharedWorker 管理器
-    MessageSocket.workerManager = new SharedWorkerManager({
+    const manager = new SharedWorkerManager({
       url: MessageSocket.config.url!,
       userId,
       token,
-      isVisible: typeof document !== 'undefined' ? !document.hidden : true,
+      isVisible: typeof document === 'undefined' || !document.hidden,
       config: MessageSocket.config,
       sharedWorkerIdleTimeout: MessageSocket.config.sharedWorkerIdleTimeout,
       logLevel: MessageSocket.config.logLevel,
       forceNewWorkerOnStart: MessageSocket.config.forceNewWorkerOnStart,
     })
-
-    // 设置错误回调（降级）
-    MessageSocket.workerManager.onError((error) => {
-      MessageSocket.logger.warn('[MessageSocket] SharedWorker 失败，降级到 Visibility 模式', error)
-      MessageSocket.currentMode = 'visibility'
-      MessageSocket.workerManager = null
-      MessageSocket.startWithVisibility(options)
+    MessageSocket.workerManager = manager
+    manager.onHalted((info) => {
+      if (MessageSocket.workerManager === manager) MessageSocket.notifyHalted(token, info)
     })
+    // 只有 Worker 启动失败才降级；过期实例的结果一律丢弃
+    const fallback = (error?: unknown) => {
+      if (MessageSocket.workerManager !== manager) return
+      MessageSocket.logger.warn('[MessageSocket] SharedWorker 启动失败，降级到 Visibility 模式', error)
+      MessageSocket.workerManager = null
+      manager.stop()
+      MessageSocket.currentMode = 'visibility'
+      MessageSocket.startWithVisibility(options)
+    }
 
     // 启动 Worker（必须先启动，创建 port 后才能注册回调）
-    const success = await MessageSocket.workerManager.start()
-
-    if (!success) {
-      // 降级
-      MessageSocket.logger.warn('[MessageSocket] SharedWorker 启动失败，降级到 Visibility 模式')
-      MessageSocket.currentMode = 'visibility'
-      MessageSocket.workerManager = null
-      MessageSocket.startWithVisibility(options)
+    let started: boolean
+    try {
+      started = await manager.start()
+    } catch (error) {
+      if (MessageSocket.workerManager === manager) fallback(error)
+      else manager.stop()
+      return
+    }
+    if (MessageSocket.workerManager !== manager) {
+      manager.stop()
+      return
+    }
+    if (!started) {
+      fallback()
       return
     }
 
     // 注册已有的回调（必须在 start() 之后，此时 port 已创建）
-    if (MessageSocket.config.callbacks && MessageSocket.config.callbacks.length > 0) {
-      MessageSocket.config.callbacks.forEach((entry) => {
-        MessageSocket.workerManager!.registerCallback(entry)
-      })
+    for (const entry of MessageSocket.config.callbacks || []) {
+      if (MessageSocket.workerManager !== manager) return
+      manager.registerCallback(entry)
     }
+  }
+
+  /** 创建直连模式（visibility/normal）客户端 */
+  private static createClient(userId: string, token: string): WebSocketClient {
+    const { url, ...clientConfig } = MessageSocket.config
+    const targetUrl = `${url}/${userId}?token=${encodeURIComponent(token)}`
+    const { onConnectionStable } = clientConfig
+    const client = new WebSocketClient({
+      ...clientConfig,
+      url: targetUrl,
+      onReconnectHalted: (info) => {
+        MessageSocket.haltState = { token, until: Date.now() + info.cooldownMs, haltCount: info.haltCount }
+        MessageSocket.notifyHalted(token, info)
+      },
+      onConnectionStable: () => {
+        if (MessageSocket.haltState?.token === token) MessageSocket.haltState = null
+        onConnectionStable?.()
+      },
+    })
+    // 注册回调（直接注册到 client，不经过 registerCallbacks）
+    if (MessageSocket.config.callbacks && MessageSocket.config.callbacks.length > 0) {
+      MessageSocket.config.callbacks.forEach((entry) => client.on(entry))
+    }
+    return client
+  }
+
+  /**
+   * 连接直连客户端。同一 token 的熔断状态跨实例继承：冷却中等到期，已到期只试探 1 次。
+   */
+  private static connectClient(client: WebSocketClient, token: string): void {
+    const halt = MessageSocket.haltState
+    if (halt && halt.token === token) client.deferConnect(halt.until, halt.haltCount)
+    else client.connect()
   }
 
   /**
@@ -390,26 +452,14 @@ export class MessageSocket {
     MessageSocket.currentUserId = userId
     MessageSocket.currentToken = token
 
-    // 构建 WebSocket URL
-    const { url, ...clientConfig } = MessageSocket.config
-    const targetUrl = `${url}/${userId}?token=${encodeURIComponent(token)}`
-
     // 创建新的 WebSocket 客户端
-    MessageSocket.client = new WebSocketClient({
-      ...clientConfig,
-      url: targetUrl,
-    })
-
-    // 注册回调（直接注册到 client，不经过 registerCallbacks）
-    if (MessageSocket.config.callbacks && MessageSocket.config.callbacks.length > 0) {
-      MessageSocket.config.callbacks.forEach((entry) => MessageSocket.client!.on(entry))
-    }
+    MessageSocket.client = MessageSocket.createClient(userId, token)
 
     // 初始化页面可见性监听
     MessageSocket.initVisibilityListener()
 
     // 连接
-    MessageSocket.client.connect()
+    MessageSocket.connectClient(MessageSocket.client, token)
   }
 
   /**
@@ -437,27 +487,15 @@ export class MessageSocket {
     MessageSocket.currentUserId = userId
     MessageSocket.currentToken = token
 
-    // 构建 WebSocket URL
-    const { url, ...clientConfig } = MessageSocket.config
-    const targetUrl = `${url}/${userId}?token=${encodeURIComponent(token)}`
-
     // 创建新的 WebSocket 客户端
-    MessageSocket.client = new WebSocketClient({
-      ...clientConfig,
-      url: targetUrl,
-    })
-
-    // 注册回调（直接注册到 client，不经过 registerCallbacks）
-    if (MessageSocket.config.callbacks && MessageSocket.config.callbacks.length > 0) {
-      MessageSocket.config.callbacks.forEach((entry) => MessageSocket.client!.on(entry))
-    }
+    MessageSocket.client = MessageSocket.createClient(userId, token)
 
     // 连接
-    MessageSocket.client.connect()
+    MessageSocket.connectClient(MessageSocket.client, token)
   }
 
   /**
-   * 停止连接
+   * 停止连接（只影响当前标签页）
    */
   public static stop(): void {
     MessageSocket.logger.info('[MessageSocket] 停止连接')
@@ -468,8 +506,10 @@ export class MessageSocket {
     }
 
     if (MessageSocket.workerManager) {
-      MessageSocket.workerManager.stop()
+      // 先置空再停止：尚在启动中的流程据此判定自己已过期
+      const manager = MessageSocket.workerManager
       MessageSocket.workerManager = null
+      manager.stop()
     }
 
     // 清理页面可见性监听
@@ -477,6 +517,16 @@ export class MessageSocket {
 
     MessageSocket.currentUserId = null
     MessageSocket.currentToken = null
+  }
+
+  /**
+   * 声明当前 token 已失效（退出登录/改密/换绑/注销/会话校验 401）后停止：
+   * SharedWorker 模式下同源所有标签页的共享连接一并断开，且同 token 不再重连；换新 token 后自动恢复。
+   */
+  public static revoke(): void {
+    if (MessageSocket.workerManager) MessageSocket.workerManager.revoke()
+    MessageSocket.haltState = null
+    MessageSocket.stop()
   }
 
   /**

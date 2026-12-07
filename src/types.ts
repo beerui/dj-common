@@ -29,6 +29,8 @@ export enum TabToWorkerMessageType {
   TAB_FORCE_RESET = 'TAB_FORCE_RESET',
   /** 网络已恢复（通知 Worker 重试连接） */
   TAB_NETWORK_ONLINE = 'TAB_NETWORK_ONLINE',
+  /** 声明某个 token 已失效（Worker 断开并停止用它重连） */
+  TAB_REVOKE = 'TAB_REVOKE',
 }
 
 /**
@@ -51,6 +53,8 @@ export enum WorkerToTabMessageType {
   WORKER_PONG = 'WORKER_PONG',
   /** 标签页不存在（需要重新初始化） */
   WORKER_TAB_NOT_FOUND = 'WORKER_TAB_NOT_FOUND',
+  /** 自动重连已熔断，或当前 token 已被声明失效 */
+  WORKER_RECONNECT_HALTED = 'WORKER_RECONNECT_HALTED',
 }
 
 /**
@@ -158,6 +162,30 @@ export interface ErrorPayload {
   message: string
   /** 错误详情 */
   error?: unknown
+}
+
+/**
+ * 作废 token 负载
+ */
+export interface RevokePayload {
+  /** 已失效的认证令牌 */
+  token: string
+}
+
+/**
+ * 重连熔断信息
+ */
+export interface ReconnectHaltInfo {
+  /** unstable：连续未稳定断开；revoked：token 已被声明失效 */
+  reason: 'unstable' | 'revoked'
+  /** 连续熔断次数 */
+  haltCount: number
+  /** 本次冷却时长（毫秒），revoked 时为 0 */
+  cooldownMs: number
+  /** 最近一次关闭码 */
+  code?: number
+  /** 最近一次连接存活时长（毫秒），从未打开时为 -1 */
+  liveMs?: number
 }
 
 /**
