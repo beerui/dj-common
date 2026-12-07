@@ -14,6 +14,7 @@ jobs:
 
     permissions:
       contents: write # 需要写权限来创建 release
+      id-token: write # OIDC Trusted Publishing 所需
 
     steps:
       - name: 检出代码
@@ -32,7 +33,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22.x'
-          registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
 
       - name: 指定 npm registry 为官方源
@@ -63,15 +63,17 @@ jobs:
           git tag -a "${TAG}" -m "Release ${TAG}"
           git push origin "${TAG}"
 
+      - name: 升级 npm 以支持 Trusted Publishing
+        run: npm install -g npm@11 && npm --version
+
       - name: 发布到 NPM
         run: |
-          if [[ ${{ github.ref }} == refs/tags/*-beta.* ]]; then
+          VERSION=$(npm pkg get version | tr -d '"')
+          if [[ "${VERSION}" == *-beta* ]]; then
             npm publish --tag beta --access public
           else
             npm publish --access public
           fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: 创建 GitHub Release
         uses: softprops/action-gh-release@v1
