@@ -1,0 +1,22 @@
+package.json
+  s_d5fbd4970b7e6c::t_a8bc8bd067aaaa 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.39",
+  "base_commit_sha": "8a898b687f274e984aa3c5f20676b2d401f29438",
+  "prompts": {},
+  "sessions": {
+    "s_d5fbd4970b7e6c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "2c38e135-77ee-4faf-9f26-d06ca83d954e",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "刘勇杰 <motou2017@163.com>",
+      "custom_attributes": {
+        "internal_commit_event_allowlist": "codeup.aliyun.com,codeup-*,devops.console.sdtyun.com,rd-*"
+      }
+    }
+  }
+}
