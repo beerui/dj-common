@@ -71,7 +71,7 @@
   },
   "repository": {
     "type": "git",
-    "url": ""
+    "url": "git+https://github.com/beerui/dj-common.git"
   },
   "publishConfig": {
     "access": "public"
